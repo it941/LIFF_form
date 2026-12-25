@@ -172,31 +172,79 @@ function loadCachedConfig() {
   } catch (e) {}
   return false;
 }
+function draftDb(mode, fn) {
+  return new Promise((resolve, reject) => {
+    const o = indexedDB.open('sg_draft', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('d');
+    o.onerror = () => reject(o.error);
+    o.onsuccess = () => {
+      const tx = o.result.transaction('d', mode);
+      const rq = fn(tx.objectStore('d'));
+      tx.oncomplete = () => { o.result.close(); resolve(rq.result); };
+      tx.onerror = tx.onabort = () => { o.result.close(); reject(tx.error); };
+    };
+  });
+}
+async function saveDraft() {
+  if (!current || !$('#submitBtn')) return;
+  const values = {};
+  FORMS[current].fields.forEach(x => { const el = $('#f_' + x.key); values[x.key] = el ? el.value : ''; });
+  const draft = { at: Date.now(), userId: profile.userId, type: current, ref: refDoc, values, images, docs };
+  try { await draftDb('readwrite', d => d.put(draft, 'form')); } catch (e) {}
+}
+async function takeDraft() {
+  try {
+    const d = await draftDb('readonly', o => o.get('form'));
+    if (!d) return null;
+    await draftDb('readwrite', o => o.delete('form'));
+    return Date.now() - d.at < 3600000 && d.userId === profile.userId && FORMS[d.type] ? d : null;
+  } catch (e) { return null; }
+}
+function restoreDraft(d) {
+  refDoc = d.ref || '';
+  showForm(d.type, d.values);
+  images = d.images || [];
+  docs = d.docs || [];
+  renderImages();
+  renderDocs();
+  formMsg('info', 'ต่ออายุการเข้าสู่ระบบให้แล้ว ข้อมูลและไฟล์เดิมยังอยู่ครบ กด "ส่งงาน" อีกครั้งได้เลย');
+}
+function formMsg(kind, text) {
+  const el = $('#formMsg');
+  if (!el) { toast(text); return; }
+  el.innerHTML = text ? `<div class="card ${kind}" style="margin:0">${esc(text)}</div>` : '';
+  if (text) el.scrollIntoView({ block: 'center' });
+}
+function showAuthError() {
+  onHome = false;
+  overlay(false);
+  $('#screen').innerHTML = `<div class="card err">
+    <b>ต่ออายุการเข้าสู่ระบบ LINE ไม่สำเร็จ งานยังไม่ถูกส่ง</b><br><br>
+    <span style="font-size:14px">ปิดหน้านี้ แล้วเปิดใหม่จากเมนูในแชท LINE ข้อมูลที่กรอกไว้จะกลับมาให้<br><br>
+    ถ้ายังขึ้นอีก แจ้งแอดมินให้ดูชีต Log แถว <code>token_error</code> และเช็กว่า <code>LOGIN_CHANNEL_ID</code> เป็น Channel ID ของ LINE Login channel</span>
+    <button class="btn ghost" onclick="store('sg_relogin', null);location.reload()">ลองใหม่</button>
+  </div>`;
+}
+async function relogin() {
+  overlay(true, 'กำลังต่ออายุการเข้าสู่ระบบ...');
+  await saveDraft();
+  if (Date.now() - Number(load('sg_relogin') || 0) < 120000) { showAuthError(); return; }
+  store('sg_relogin', String(Date.now()));
+  if (!load('sg_relogin')) { showAuthError(); return; }
+  const q = queryFromLocation();
+  const keep = new URLSearchParams();
+  ['view', 'resubmit', 'page'].forEach(k => { if (q[k]) keep.set(k, q[k]); });
+  const qs = keep.toString() ? '?' + keep.toString() : '';
+  try { liff.logout(); } catch (e) {}
+  setTimeout(showAuthError, 15000);
+  if (liff.isInClient()) location.replace('https://liff.line.me/' + LIFF_ID + qs);
+  else liff.login({ redirectUri: location.origin + location.pathname + qs });
+}
 function handleErr(e) {
   const m = e && (e.message || String(e));
-  if (m && m.indexOf('TOKEN_INVALID') >= 0) {
-    let tries = 0;
-    try { tries = Number(sessionStorage.getItem('relogin') || 0); } catch (x) {}
-    if (tries >= 1) {
-      try { sessionStorage.removeItem('relogin'); } catch (x) {}
-      overlay(false);
-      $('#screen').innerHTML = `<div class="card err">
-        <b>เข้าสู่ระบบ LINE ได้ แต่เซิร์ฟเวอร์ตรวจสอบตัวตนไม่ผ่าน</b><br><br>
-        <span style="font-size:14px">ให้แอดมินเช็ก:<br>
-        1. <code>LOGIN_CHANNEL_ID</code> ใน Script Properties ต้องเป็น Channel ID ของ <b>LINE Login channel</b> (ไม่ใช่ Messaging API)<br>
-        2. Apps Script ถูก Deploy เป็น New version หลังวางโค้ดล่าสุด<br>
-        3. ดูชีต Log แถว <code>token_error</code></span>
-        <button class="btn ghost" onclick="try{sessionStorage.clear()}catch(x){};try{liff.logout()}catch(x){};location.reload()">ลองใหม่</button>
-      </div>`;
-      return true;
-    }
-    try { sessionStorage.setItem('relogin', String(tries + 1)); } catch (x) {}
-    overlay(true, 'กำลังเข้าสู่ระบบใหม่...');
-    try { liff.logout(); } catch (x) {}
-    liff.login({ redirectUri: location.href });
-    return true;
-  }
-  return false;
+  if (!m || m.indexOf('TOKEN_INVALID') < 0) return false;
+  relogin();
+  return true;
 }
 
 async function main() {
@@ -215,7 +263,7 @@ async function main() {
     await liff.init({ liffId: LIFF_ID });
     if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
     idToken = liff.getIDToken() || '';
-    if (!idToken) { try { liff.logout(); } catch (x) {} liff.login({ redirectUri: location.href }); return; }
+    if (!idToken) { relogin(); return; }
     const cfgReq = api('config');
     const meReq = api('whoAmI');
     const dec = liff.getDecodedIDToken() || {};
@@ -238,13 +286,18 @@ async function main() {
     }).catch(() => {});
     const me = await meReq;
     profile = Object.assign({}, me.user, { verified: true });
-    try { sessionStorage.removeItem('relogin'); } catch (x) {}
+    store('sg_relogin', null);
     $('#who').textContent = profile.displayName || '';
     if (profile.pictureUrl) $('#avatar').src = profile.pictureUrl;
     if (needServer) {
       if (!hasCache) { const cfg = await cfgReq; FORMS = cfg.forms || {}; MANAGER_SET = !!cfg.managerSet; }
-      await route(q);
+    }
+    const draft = needServer || onHome ? await takeDraft() : null;
+    if (draft) {
+      restoreDraft(draft);
       overlay(false);
+    } else if (needServer) {
+      if (await route(q) !== false) overlay(false);
     } else if (onHome) {
       showHome();
     }
@@ -263,7 +316,8 @@ async function route(q) {
     else if (q.page === 'mine') await showMine();
     else showHome();
   } catch (e) {
-    if (!handleErr(e)) $('#screen').innerHTML = '<div class="card err">เกิดข้อผิดพลาด: ' + esc(e.message || e) + '</div>';
+    if (handleErr(e)) return false;
+    $('#screen').innerHTML = '<div class="card err">เกิดข้อผิดพลาด: ' + esc(e.message || e) + '</div>';
   }
 }
 
@@ -345,6 +399,7 @@ function showForm(type, prefill) {
       <label class="addbtn">📎 แนบไฟล์<input type="file" multiple hidden onchange="addDocs(this)"></label>
       <div class="hint">ไฟล์ละไม่เกิน ${MAX_DOC_MB} MB</div>
     </div>
+    <div id="formMsg"></div>
     <button id="submitBtn" class="btn primary" onclick="submit()">ส่งงาน</button>`;
   scrollTop();
 }
@@ -418,10 +473,11 @@ async function submit() {
   for (const x of f.fields) {
     const el = $('#f_' + x.key);
     values[x.key] = (el.value || '').trim();
-    if (x.required && !values[x.key]) { toast('กรุณากรอก ' + x.label); el.focus(); return; }
+    if (x.required && !values[x.key]) { formMsg('err', 'ยังส่งไม่ได้ กรุณากรอก: ' + x.label); toast('กรุณากรอก ' + x.label); el.focus(); return; }
   }
   const btn = $('#submitBtn');
   btn.disabled = true;
+  formMsg('', '');
   overlay(true, 'กำลังส่งงาน...');
   try {
     const payload = {
@@ -433,15 +489,24 @@ async function submit() {
     };
     const r = await api('submitForm', { payload });
     if (!r.ok) throw new Error(r.message);
-    showResult(r.docId, r.notified);
+    showResult(r.docId, r.notified, r.notifyError);
   } catch (e) {
-    if (!handleErr(e)) toast('ส่งไม่สำเร็จ: ' + (e.message || e));
     btn.disabled = false;
+    if (handleErr(e)) return;
+    const net = e instanceof TypeError;
+    formMsg('err', net
+      ? 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ เช็กอินเทอร์เน็ต แล้วดูที่ "งานของฉัน" ก่อนว่างานเข้าไปแล้วหรือยัง ถ้ายังไม่มีให้กดส่งอีกครั้ง'
+      : 'ส่งไม่สำเร็จ: ' + (e.message || e));
   }
   overlay(false);
 }
 
-function showResult(docId, notified) {
+function showResult(docId, notified, notifyError) {
+  const why = notifyError === 'no_manager'
+    ? 'บันทึกข้อมูลแล้ว แต่ยังไม่ได้ตั้ง Manager จึงยังไม่มีการแจ้งเตือน'
+    : notifyError === 'quota'
+      ? 'บันทึกข้อมูลแล้ว แต่ข้อความ LINE ของเดือนนี้เต็มโควต้า Manager จะไม่ได้รับแจ้งเตือน กรุณาแจ้ง Manager โดยตรง'
+      : 'บันทึกข้อมูลแล้ว แต่ส่งแจ้งเตือนหา Manager ไม่สำเร็จ กรุณาแจ้ง Manager โดยตรง';
   onHome = false;
   $('#screen').innerHTML = `
     <div class="fill">
@@ -449,7 +514,7 @@ function showResult(docId, notified) {
         <div class="big">✅</div>
         <h2>ส่งงานเรียบร้อย</h2>
         <div class="id">${esc(docId)}</div>
-        <p>${notified ? 'ระบบแจ้งเตือน Manager แล้ว ผลการอนุมัติจะส่งมาทาง LINE ของคุณ' : 'บันทึกข้อมูลแล้ว แต่ยังไม่ได้ตั้ง Manager จึงยังไม่มีการแจ้งเตือน'}</p>
+        <p>${notified ? 'ระบบแจ้งเตือน Manager แล้ว ผลการอนุมัติจะส่งมาทาง LINE ของคุณ' : why}</p>
       </div>
       <div class="actions">
         <button class="btn ghost" onclick="openDetail('${esc(docId)}')">ดูรายละเอียด</button>
@@ -583,7 +648,7 @@ async function decide(id, decision) {
     const r = await api('decide', { docId: id, decision, reason });
     overlay(false);
     if (!r.ok) { toast(r.message); return; }
-    toast((decision === 'approve' ? 'อนุมัติ ' : 'ปฏิเสธ ') + id + ' แล้ว แจ้งผู้ส่งเรียบร้อย');
+    toast((decision === 'approve' ? 'อนุมัติ ' : 'ปฏิเสธ ') + id + (r.notified === false ? ' แล้ว แต่แจ้งผู้ส่งทาง LINE ไม่สำเร็จ' : ' แล้ว แจ้งผู้ส่งเรียบร้อย'));
     await openDetail(id);
   } catch (e) { overlay(false); if (!handleErr(e)) toast('ผิดพลาด: ' + (e.message || e)); }
 }

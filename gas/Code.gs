@@ -222,7 +222,7 @@ function handleText(ev, userId) {
       return lineReply(ev.replyToken, [{ type: 'text', text: 'ยกเลิกการปฏิเสธ ' + pending + ' แล้ว' }]);
     }
     const r = updateStatus(pending, CONFIG.STATUS_REJECTED, { userId: userId, displayName: p.getProperty('MANAGER_NAME') }, text);
-    return lineReply(ev.replyToken, [{ type: 'text', text: r.ok ? 'ปฏิเสธ ' + pending + ' แล้ว และแจ้งผู้ส่งเรียบร้อย' : r.message }]);
+    return lineReply(ev.replyToken, [{ type: 'text', text: r.ok ? 'ปฏิเสธ ' + pending + ' แล้ว' + notifyText(r) : r.message }]);
   }
 }
 
@@ -239,7 +239,7 @@ function handlePostback(ev, userId) {
   }
   if (data.action === 'approve') {
     const r = updateStatus(doc.docId, CONFIG.STATUS_APPROVED, { userId: userId, displayName: props().getProperty('MANAGER_NAME') }, '');
-    return lineReply(ev.replyToken, [{ type: 'text', text: r.ok ? 'อนุมัติ ' + doc.docId + ' แล้ว และแจ้งผู้ส่งเรียบร้อย' : r.message }]);
+    return lineReply(ev.replyToken, [{ type: 'text', text: r.ok ? 'อนุมัติ ' + doc.docId + ' แล้ว' + notifyText(r) : r.message }]);
   }
   if (data.action === 'reject') {
     CacheService.getScriptCache().put('reject_' + userId, doc.docId, 600);
@@ -310,8 +310,8 @@ function submitForm(idToken, payload) {
     const r = sh.getLastRow() + 1;
     sh.getRange(r, 1, 1, row.length).setNumberFormat('@').setValues([row]);
     log(docId, f.title, 'submit', u.displayName, payload.ref ? 'ส่งใหม่จาก ' + payload.ref : '');
-    const notified = notifyManager(docId);
-    return { ok: true, docId: docId, notified: notified };
+    const notifyError = notifyManager(docId);
+    return { ok: true, docId: docId, notified: !notifyError, notifyError: notifyError };
   } finally {
     lock.releaseLock();
   }
@@ -484,8 +484,8 @@ function updateStatus(docId, status, by, reason) {
   doc.decidedBy = byName;
   doc.decidedAt = at;
   doc.reason = reason || '';
-  notifySubmitter(doc);
-  return { ok: true, status: status };
+  const notifyError = notifySubmitter(doc);
+  return { ok: true, status: status, notified: !notifyError, notifyError: notifyError };
 }
 
 function liffUrl(q) {
@@ -508,7 +508,7 @@ function notifyManager(docId) {
   const mid = props().getProperty('MANAGER_USER_ID');
   if (!mid) {
     log(docId, '', 'no_manager', '', 'ยังไม่ได้ตั้ง Manager');
-    return false;
+    return 'no_manager';
   }
   const doc = findDoc(docId);
   const rows = doc.fields.slice(0, 6).map(function (x) { return kv(x.label, String(x.value || '-').slice(0, 150)); });
@@ -547,18 +547,17 @@ function notifyManager(docId) {
       }
     }
   };
-  const res = linePush(mid, [msg]);
-  return res.getResponseCode() < 300;
+  return pushError(linePush(mid, [msg]));
 }
 
 function notifySubmitter(doc) {
-  if (!doc.userId) return;
+  if (!doc.userId) return 'no_user';
   const ok = doc.status === CONFIG.STATUS_APPROVED;
   const body = [kv('เลขเอกสาร', doc.docId), kv('ประเภท', doc.title), kv('ผู้ตัดสิน', doc.decidedBy), kv('เวลา', doc.decidedAt)];
   if (!ok) body.push(kv('เหตุผล', doc.reason || '-'));
   const footer = [{ type: 'button', style: 'secondary', height: 'sm', action: { type: 'uri', label: 'ดูรายละเอียด', uri: liffUrl('view=' + doc.docId) } }];
   if (!ok) footer.push({ type: 'button', style: 'primary', color: doc.color, height: 'sm', action: { type: 'uri', label: 'แก้ไขแล้วส่งใหม่', uri: liffUrl('resubmit=' + doc.docId) } });
-  linePush(doc.userId, [{
+  return pushError(linePush(doc.userId, [{
     type: 'flex',
     altText: (ok ? 'สำเร็จ: ' : 'ไม่สำเร็จ: ') + doc.docId + ' ' + doc.status,
     contents: {
@@ -576,7 +575,7 @@ function notifySubmitter(doc) {
       body: { type: 'box', layout: 'vertical', spacing: 'md', contents: body },
       footer: { type: 'box', layout: 'vertical', spacing: 'sm', contents: footer }
     }
-  }]);
+  }]));
 }
 
 function lineApi(path, payload) {
@@ -590,6 +589,26 @@ function lineApi(path, payload) {
   });
   if (res.getResponseCode() >= 300) log('', '', 'line_error', path, res.getContentText());
   return res;
+}
+
+function pushError(res) {
+  const code = res.getResponseCode();
+  if (code < 300) return '';
+  return code === 429 && /monthly limit/i.test(res.getContentText()) ? 'quota' : 'error';
+}
+
+function notifyText(r) {
+  if (r.notified) return ' และแจ้งผู้ส่งเรียบร้อย';
+  return r.notifyError === 'quota'
+    ? '\nแต่ข้อความ LINE เดือนนี้เต็มโควต้า ผู้ส่งจะไม่ได้รับแจ้งผล กรุณาแจ้งผู้ส่งโดยตรง'
+    : '\nแต่แจ้งผู้ส่งทาง LINE ไม่สำเร็จ กรุณาแจ้งผู้ส่งโดยตรง';
+}
+
+function checkQuota() {
+  const opt = { headers: { Authorization: 'Bearer ' + props().getProperty('CHANNEL_ACCESS_TOKEN') }, muteHttpExceptions: true };
+  const quota = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/quota', opt).getContentText();
+  const used = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/quota/consumption', opt).getContentText();
+  Logger.log('โควต้าเดือนนี้: ' + quota + '\nใช้ไปแล้ว: ' + used);
 }
 
 function linePush(to, messages) {

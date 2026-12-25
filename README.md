@@ -146,3 +146,5 @@ Body ที่มี `events` ถือเป็น webhook จาก LINE
 | พิมพ์ key แล้วบอทเงียบ | token ผิด, Use webhook ปิด, Auto-reply เปิด → ดู Log |
 | ไม่ได้รับข้อความ | ไม่ได้เพิ่มเพื่อน OA หรือ 2 channel คนละ Provider → Log แถว `line_error` |
 | รูปไม่ขึ้น | บัญชี Google ที่รัน script ถูกบล็อกแชร์ลิงก์สาธารณะ |
+| กดส่งแล้วขึ้น "ต่ออายุการเข้าสู่ระบบ" | ปกติ token ของ LINE มีอายุ 1 ชั่วโมง ระบบเปิดหน้าใหม่พร้อมข้อมูลเดิม ให้กดส่งอีกครั้ง |
+| งานเข้า Sheet แต่ Manager ไม่ได้รับแจ้ง | รัน `checkQuota` ใน Apps Script ดูโควต้าข้อความ และดู Log แถว `line_error` |
